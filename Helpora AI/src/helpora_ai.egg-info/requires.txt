@@ -1,0 +1,9 @@
+fastapi>=0.115
+langchain>=0.3
+langchain-openai>=0.3
+langgraph>=0.2
+uvicorn[standard]>=0.34
+
+[dev]
+httpx>=0.28
+pytest>=8.3
