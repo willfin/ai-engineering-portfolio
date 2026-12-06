@@ -45,6 +45,8 @@ class TicketRepository:
                     missing_information TEXT NOT NULL,
                     summary TEXT NOT NULL,
                     citations TEXT NOT NULL DEFAULT '[]',
+                    vip_customer INTEGER NOT NULL DEFAULT 0,
+                    frustration_detected INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -65,6 +67,14 @@ class TicketRepository:
             if "citations" not in ticket_columns:
                 connection.execute(
                     "ALTER TABLE tickets ADD COLUMN citations TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "vip_customer" not in ticket_columns:
+                connection.execute(
+                    "ALTER TABLE tickets ADD COLUMN vip_customer INTEGER NOT NULL DEFAULT 0"
+                )
+            if "frustration_detected" not in ticket_columns:
+                connection.execute(
+                    "ALTER TABLE tickets ADD COLUMN frustration_detected INTEGER NOT NULL DEFAULT 0"
                 )
 
     @staticmethod
@@ -87,6 +97,7 @@ class TicketRepository:
                 [citation.model_dump() for citation in analysis.citations],
                 ensure_ascii=False,
             ),
+            int(analysis.frustration_detected),
             "escalated" if analysis.requires_human else "open",
         )
 
@@ -98,6 +109,7 @@ class TicketRepository:
         channel: str,
         customer_message: str,
         analysis: TicketAnalysis,
+        vip_customer: bool = False,
     ) -> dict[str, Any]:
         ticket_id = uuid.uuid4().hex
         now = self._now()
@@ -108,16 +120,19 @@ class TicketRepository:
                 INSERT INTO tickets (
                     id, tenant_id, customer_id, channel, status, intent, category,
                     priority, language, sentiment, confidence, requires_human,
-                    missing_information, summary, citations, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    missing_information, summary, citations, vip_customer,
+                    frustration_detected, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ticket_id,
                     tenant_id,
                     customer_id,
                     channel,
-                    values[10],
+                    values[11],
                     *values[:10],
+                    int(vip_customer),
+                    values[10],
                     now,
                     now,
                 ),
@@ -133,6 +148,7 @@ class TicketRepository:
         ticket_id: str,
         customer_message: str,
         analysis: TicketAnalysis,
+        vip_customer: bool = False,
     ) -> dict[str, Any] | None:
         now = self._now()
         values = self._analysis_values(analysis)
@@ -142,12 +158,15 @@ class TicketRepository:
                 UPDATE tickets
                 SET status = ?, intent = ?, category = ?, priority = ?, language = ?,
                     sentiment = ?, confidence = ?, requires_human = ?,
-                    missing_information = ?, summary = ?, citations = ?, updated_at = ?
+                    missing_information = ?, summary = ?, citations = ?,
+                    vip_customer = ?, frustration_detected = ?, updated_at = ?
                 WHERE tenant_id = ? AND id = ?
                 """,
                 (
-                    values[10],
+                    values[11],
                     *values[:10],
+                    int(vip_customer),
+                    values[10],
                     now,
                     tenant_id,
                     ticket_id,
@@ -180,6 +199,8 @@ class TicketRepository:
     ) -> dict[str, Any]:
         result = dict(ticket)
         result["requires_human"] = bool(result["requires_human"])
+        result["vip_customer"] = bool(result["vip_customer"])
+        result["frustration_detected"] = bool(result["frustration_detected"])
         result["missing_information"] = json.loads(result["missing_information"])
         result["citations"] = json.loads(result["citations"])
         if messages is not None:
@@ -219,3 +240,14 @@ class TicketRepository:
                 (tenant_id, limit, offset),
             ).fetchall()
         return [self._serialize_ticket(ticket) for ticket in tickets]
+
+    def resolve_ticket(self, tenant_id: str, ticket_id: str) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE tickets SET status = 'resolved', updated_at = ?
+                WHERE tenant_id = ? AND id = ? AND status != 'resolved'
+                """,
+                (self._now(), tenant_id, ticket_id),
+            )
+        return cursor.rowcount > 0

@@ -15,7 +15,7 @@ TicketCategory = Literal[
 ]
 TicketPriority = Literal["low", "normal", "high", "urgent"]
 TicketSentiment = Literal["positive", "neutral", "negative", "frustrated"]
-TicketStatus = Literal["open", "escalated"]
+TicketStatus = Literal["open", "escalated", "resolved"]
 Channel = Literal["web", "email", "whatsapp"]
 DocumentStatus = Literal["pending", "indexed", "failed"]
 
@@ -83,6 +83,7 @@ class TicketAnalysis(BaseModel):
     summary: str = Field(min_length=1)
     reply: str = Field(min_length=1)
     citations: list[KnowledgeCitation] = Field(default_factory=list)
+    frustration_detected: bool = False
 
 
 class TicketMessage(BaseModel):
@@ -105,6 +106,8 @@ class TicketView(BaseModel):
     sentiment: TicketSentiment
     confidence: float
     requires_human: bool
+    vip_customer: bool = False
+    frustration_detected: bool = False
     missing_information: list[str]
     summary: str
     citations: list[KnowledgeCitation] = Field(default_factory=list)

@@ -41,15 +41,18 @@ class FakeAnalyzer:
     def __init__(self) -> None:
         self.conversations: list[list[dict[str, str]]] = []
         self.knowledge_contexts: list[list[KnowledgePassage]] = []
+        self.customer_contexts: list[dict[str, str]] = []
 
     def analyze(
         self,
         conversation: list[dict[str, str]],
         knowledge_context: list[KnowledgePassage] | None = None,
+        customer_context: dict[str, str] | None = None,
     ) -> TicketAnalysis:
         self.conversations.append(conversation)
         context = knowledge_context or []
         self.knowledge_contexts.append(context)
+        self.customer_contexts.append(customer_context or {})
         customer_messages = [
             message["content"]
             for message in conversation
@@ -75,6 +78,10 @@ class FakeAnalyzer:
             summary=f"Customer asks about: {customer_messages[-1]}",
             reply="Please share your order number so I can check.",
             citations=citations,
+            frustration_detected=any(
+                term in " ".join(customer_messages).lower()
+                for term in ("frustrated", "angry", "unacceptable")
+            ),
         )
 
 
@@ -149,8 +156,9 @@ def test_low_confidence_ticket_is_escalated(tmp_path: Path) -> None:
     def low_confidence(
         conversation: list[dict[str, str]],
         knowledge_context: list[KnowledgePassage] | None = None,
+        customer_context: dict[str, str] | None = None,
     ) -> TicketAnalysis:
-        result = original_analyze(conversation, knowledge_context)
+        result = original_analyze(conversation, knowledge_context, customer_context)
         return result.model_copy(update={"confidence": 0.2})
 
     analyzer.analyze = low_confidence  # type: ignore[method-assign]

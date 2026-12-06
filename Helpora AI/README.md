@@ -51,6 +51,19 @@ reciprocal-rank fusion.
 - `POST /integrations/orders/delayed-delivery` accepts signed delayed-delivery
   events, verifies the current order status with the provider, and notifies the
   configured notifier once per tenant/event ID.
+- `GET /returns/policy?tenant_id=...` reads a tenant's return/refund policy;
+  `PUT /returns/policy` configures the return window, supported requests, and
+  evidence rules. Human approval remains mandatory.
+- `POST /returns/eligibility` checks a return, refund, or replacement request
+  against provider-confirmed order facts and the tenant policy.
+- `POST /returns/requests` records an eligible request; list and detail routes
+  are available at `/returns/requests`.
+- `POST /returns/requests/{request_id}/evidence?tenant_id=...` attaches evidence
+  references for requests awaiting evidence.
+- `POST /returns/requests/{request_id}/decision?tenant_id=...` records a
+  human approve/reject decision. Approval submits the action to the provider.
+- `GET /refunds/{order_id}/status?tenant_id=...&customer_id=...` returns the
+  provider-confirmed refund status.
 - `POST /knowledge/documents` creates and indexes a tenant-scoped text document.
 - `GET /knowledge/documents?tenant_id=...` lists document status and freshness.
 - `GET /knowledge/documents/{document_id}?tenant_id=...` retrieves document
@@ -62,6 +75,26 @@ reciprocal-rank fusion.
   knowledge base. Optional `locale`, `product`, and `customer_segment` filters
   allow scoped content; `include_stale` defaults to true for this admin-oriented
   endpoint.
+- `GET /experience/policy?tenant_id=...` and `PUT /experience/policy` read and
+  configure tenant VIP tiers.
+- `PUT /experience/customers/{customer_id}` and
+  `GET /experience/customers/{customer_id}?tenant_id=...` manage customer
+  personalization, trusted VIP attributes, contact details, and channel opt-in.
+- `GET /experience/complaints?tenant_id=...` lists complaint/frustration cases;
+  `PATCH /experience/complaints/{complaint_id}?tenant_id=...` updates status.
+- `POST /experience/follow-ups` schedules an email or WhatsApp follow-up only
+  when the customer profile has the contact and opted in to that channel.
+  `GET /experience/follow-ups?tenant_id=...` lists scheduled/delivery states.
+- `POST /experience/follow-ups/dispatch-due` dispatches due follow-ups. A
+  scheduler must provide `X-Helpora-Scheduler-Token`, matching
+  `HELPORA_SCHEDULER_TOKEN`.
+- `POST /tickets/{ticket_id}/resolve?tenant_id=...` resolves a ticket.
+- `POST /experience/tickets/{ticket_id}/surveys?tenant_id=...` issues a
+  one-time response token for a resolved ticket; clients can display or deliver
+  the survey invitation. `POST /experience/surveys/{survey_id}/responses`
+  accepts a 1-5 rating using that token.
+- `GET /experience/surveys?tenant_id=...` lists survey outcomes without
+  exposing response tokens.
 
 Ticket creation payload:
 
@@ -95,6 +128,23 @@ source citations in the ticket response. Stale documents (based on their
 from customer-facing retrieval. Without a configured freshness window, a source
 is not automatically considered stale.
 
+## Customer experience management
+
+Customer profiles and experience policies are tenant-scoped in SQLite. VIP is
+derived only from the trusted `is_vip` profile field or a configured matching
+customer tier; it is not inferred by the AI. Only a customer's first name and
+preferred language are passed to the response model for personalization, not
+VIP status or arbitrary profile attributes. Ticket sentiment and
+`frustration_detected` are saved for agent review; complaint-category or
+frustration signals create an open complaint case linked to the ticket.
+
+Follow-up dispatch is designed to be called periodically by a scheduler.
+Consent and channel contact are checked both when scheduling and immediately
+before delivery. The notifier must honor the supplied idempotency key.
+Satisfaction surveys are issued only for resolved tickets; the response token
+is returned once and only its hash is stored. The client or a configured
+messaging integration is responsible for delivering the invitation.
+
 ## Order integration
 
 The order API is provider-agnostic. Implement the `OrderProvider` protocol in
@@ -118,17 +168,54 @@ this starter. Order lookup and change requests therefore return `503` until an
 stored locally and need an agent workflow or external helpdesk integration to
 be actioned.
 
+Returns/refunds/replacements use a separate `ReturnProvider` protocol in
+`src/helpora/returns.py`. Implement provider-backed customer/order lookup,
+refund-status retrieval, and approved-request submission, then inject it when
+creating the app. A default tenant policy allows requests within 30 days of a
+provider-confirmed delivery; configure a tenant-specific policy as needed.
+Damaged and wrong-item requests require evidence references by default. All
+actions require a recorded human approval before provider submission; an
+approval rechecks current eligibility. Provider submission must honor the
+tenant/request idempotency key and return only confirmed states. Damage photos
+or evidence files themselves are not uploaded or stored by this service;
+evidence references must point to a separately secured storage system.
+
+Example return request:
+
+```json
+{
+  "tenant_id": "tenant-a",
+  "customer_id": "customer-123",
+  "order_id": "ORDER-123",
+  "request_type": "replacement",
+  "reason": "damaged",
+  "details": "The item arrived cracked.",
+  "evidence_references": []
+}
+```
+
+The request remains `pending_evidence` until evidence references are attached,
+then `pending_approval` until an authorized agent approves or rejects it. A
+provider submission is only reported as `submitted` or `completed` when the
+provider confirms that result. The current approval route expects an
+`approver_id` but does not authenticate it; protect it behind staff
+authentication and authorization before production.
+
 ## Important deployment notes
 
 This is a functional application slice, not a production-ready public service.
-Tenant IDs are accepted as request data for local integration and **are not
-authentication**. Before deployment, derive tenant identity and customer
-identity from verified principals, and enforce authorization on every route,
-especially knowledge document administration and order lookups. Document ingestion currently accepts plain
+Tenant IDs and profile/consent fields are accepted as request data for local
+integration and **are not authentication or proof of customer consent**. Before
+deployment, derive tenant identity and customer identity from verified
+principals, enforce authorization on every route, and source VIP/consent facts
+from a trusted CRM or authenticated flow. The follow-up scheduler token is a
+service credential, not a replacement for staff/customer authentication.
+Document ingestion currently accepts plain
 text; connectors for file formats and external knowledge systems remain future
 work. The agent console and handoff transport, channel webhooks, and
-integration-backed order actions are also separate implementation work; this
-service does not claim to verify order facts or complete business actions.
+integration-backed order actions still need provider-specific implementations;
+the service does not claim to verify order facts or complete business actions
+without those providers.
 
 ## Tests
 
