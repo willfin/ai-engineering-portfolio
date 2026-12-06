@@ -3,21 +3,66 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from helpora.main import create_app
+from helpora.knowledge import KnowledgeBase
 from helpora.repository import TicketRepository
-from helpora.schemas import TicketAnalysis
+from helpora.schemas import (
+    KnowledgeCitation,
+    KnowledgeDocumentRequest,
+    KnowledgePassage,
+    TicketAnalysis,
+)
+
+
+class FakeEmbeddings:
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [self._vector(text) for text in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._vector(text)
+
+    @staticmethod
+    def _vector(text: str) -> list[float]:
+        lowered = text.lower()
+        return [
+            float(any(term in lowered for term in ("refund", "money back", "return"))),
+            float(any(term in lowered for term in ("shipping", "delivery", "shipment"))),
+        ]
+
+
+class FailingEmbeddings:
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        raise RuntimeError("provider unavailable")
+
+    def embed_query(self, text: str) -> list[float]:
+        raise RuntimeError("provider unavailable")
 
 
 class FakeAnalyzer:
     def __init__(self) -> None:
         self.conversations: list[list[dict[str, str]]] = []
+        self.knowledge_contexts: list[list[KnowledgePassage]] = []
 
-    def analyze(self, conversation: list[dict[str, str]]) -> TicketAnalysis:
+    def analyze(
+        self,
+        conversation: list[dict[str, str]],
+        knowledge_context: list[KnowledgePassage] | None = None,
+    ) -> TicketAnalysis:
         self.conversations.append(conversation)
+        context = knowledge_context or []
+        self.knowledge_contexts.append(context)
         customer_messages = [
             message["content"]
             for message in conversation
             if message["role"] == "customer"
         ]
+        citations = [
+            KnowledgeCitation(
+                document_id=context[0].document_id,
+                title=context[0].title,
+                source_uri=context[0].source_uri,
+                snippet=context[0].snippet,
+            )
+        ] if context else []
         return TicketAnalysis(
             intent="check order status",
             category="order_status",
@@ -29,6 +74,7 @@ class FakeAnalyzer:
             missing_information=[],
             summary=f"Customer asks about: {customer_messages[-1]}",
             reply="Please share your order number so I can check.",
+            citations=citations,
         )
 
 
@@ -100,8 +146,11 @@ def test_low_confidence_ticket_is_escalated(tmp_path: Path) -> None:
     client, analyzer = make_client(tmp_path)
     original_analyze = analyzer.analyze
 
-    def low_confidence(conversation: list[dict[str, str]]) -> TicketAnalysis:
-        result = original_analyze(conversation)
+    def low_confidence(
+        conversation: list[dict[str, str]],
+        knowledge_context: list[KnowledgePassage] | None = None,
+    ) -> TicketAnalysis:
+        result = original_analyze(conversation, knowledge_context)
         return result.model_copy(update={"confidence": 0.2})
 
     analyzer.analyze = low_confidence  # type: ignore[method-assign]
@@ -134,3 +183,175 @@ def test_unconfigured_model_returns_service_unavailable(
     )
 
     assert response.status_code == 503
+
+
+def test_knowledge_documents_are_tenant_scoped_and_cited_in_tickets(
+    tmp_path: Path,
+) -> None:
+    database_path = tmp_path / "tickets.db"
+    repository = TicketRepository(database_path)
+    analyzer = FakeAnalyzer()
+    app = create_app(
+        repository=repository,
+        analyzer=analyzer,
+        knowledge_base=KnowledgeBase(database_path),
+    )
+    client = TestClient(app)
+    created_document = client.post(
+        "/knowledge/documents",
+        json={
+            "tenant_id": "tenant-a",
+            "title": "Shipping FAQ",
+            "content": "Standard shipping usually takes three to five business days.",
+            "source_uri": "https://docs.example.test/shipping",
+            "locale": "en",
+            "product": "standard",
+        },
+    )
+
+    assert created_document.status_code == 201
+    assert created_document.json()["status"] == "indexed"
+    search = client.get(
+        "/knowledge/search",
+        params={
+            "tenant_id": "tenant-a",
+            "query": "shipping time",
+            "locale": "en",
+            "product": "standard",
+        },
+    )
+    assert search.status_code == 200
+    assert search.json()["retrieval_mode"] == "lexical"
+    assert search.json()["results"][0]["document_id"] == created_document.json()["id"]
+
+    hidden = client.get(
+        "/knowledge/search",
+        params={"tenant_id": "tenant-b", "query": "shipping time"},
+    )
+    assert hidden.json()["results"] == []
+
+    ticket = client.post(
+        "/tickets",
+        json={
+            "tenant_id": "tenant-a",
+            "channel": "web",
+            "message": "How long does shipping take?",
+            "locale": "en",
+            "product": "standard",
+        },
+    )
+    assert ticket.status_code == 201
+    assert analyzer.knowledge_contexts[-1][0].document_id == created_document.json()["id"]
+    assert ticket.json()["citations"][0]["title"] == "Shipping FAQ"
+
+
+def test_hybrid_search_reranks_semantic_and_keyword_results(
+    tmp_path: Path,
+) -> None:
+    knowledge = KnowledgeBase(
+        tmp_path / "knowledge.db",
+        embeddings=FakeEmbeddings(),
+    )
+    knowledge.create_document(
+        KnowledgeDocumentRequest(
+            tenant_id="tenant-a",
+            title="Refund policy",
+            content="Refunds are returned to the original payment method.",
+        )
+    )
+
+    results, retrieval_mode = knowledge.search(
+        tenant_id="tenant-a",
+        query="refunds process",
+    )
+
+    assert retrieval_mode == "hybrid"
+    assert results[0].title == "Refund policy"
+
+
+def test_stale_knowledge_is_excluded_from_customer_retrieval(
+    tmp_path: Path,
+) -> None:
+    knowledge = KnowledgeBase(tmp_path / "knowledge.db")
+    document = knowledge.create_document(
+        KnowledgeDocumentRequest(
+            tenant_id="tenant-a",
+            title="Old returns policy",
+            content="Returns are accepted within thirty days.",
+            source_updated_at="2020-01-01T00:00:00+00:00",
+            freshness_days=30,
+        )
+    )
+
+    fresh_results, _ = knowledge.search(
+        tenant_id="tenant-a",
+        query="returns policy",
+    )
+    admin_results, _ = knowledge.search(
+        tenant_id="tenant-a",
+        query="returns policy",
+        include_stale=True,
+    )
+
+    assert document["is_stale"] is True
+    assert fresh_results == []
+    assert admin_results[0].is_stale is True
+
+
+def test_knowledge_document_update_and_delete_refresh_search_index(
+    tmp_path: Path,
+) -> None:
+    knowledge = KnowledgeBase(tmp_path / "knowledge.db")
+    document = knowledge.create_document(
+        KnowledgeDocumentRequest(
+            tenant_id="tenant-a",
+            title="Shipping FAQ",
+            content="Shipping takes five days.",
+        )
+    )
+    updated = knowledge.update_document(
+        "tenant-a",
+        document["id"],
+        KnowledgeDocumentRequest(
+            tenant_id="tenant-a",
+            title="Updated Shipping FAQ",
+            content="Express delivery takes one day.",
+        ),
+    )
+
+    assert updated is not None
+    assert updated["title"] == "Updated Shipping FAQ"
+    assert knowledge.search(tenant_id="tenant-a", query="shipping five")[0] == []
+    assert knowledge.search(tenant_id="tenant-a", query="express delivery")[0][0].title == (
+        "Updated Shipping FAQ"
+    )
+    assert knowledge.delete_document("tenant-b", document["id"]) is False
+    assert knowledge.delete_document("tenant-a", document["id"]) is True
+    assert knowledge.search(tenant_id="tenant-a", query="express delivery")[0] == []
+
+
+def test_embedding_failure_is_reported_and_document_status_is_visible(
+    tmp_path: Path,
+) -> None:
+    database_path = tmp_path / "tickets.db"
+    repository = TicketRepository(database_path)
+    knowledge = KnowledgeBase(database_path, embeddings=FailingEmbeddings())
+    app = create_app(repository=repository, knowledge_base=knowledge)
+    client = TestClient(app)
+
+    response = client.post(
+        "/knowledge/documents",
+        json={
+            "tenant_id": "tenant-a",
+            "title": "Shipping FAQ",
+            "content": "Shipping times vary by destination.",
+        },
+    )
+
+    assert response.status_code == 503
+    document = client.get(
+        "/knowledge/documents",
+        params={"tenant_id": "tenant-a"},
+    ).json()["items"][0]
+    assert document["status"] == "failed"
+    assert "embedding provider" in document["ingestion_error"]

@@ -15,6 +15,10 @@ class TicketRepository:
             Path(self._database_path).parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
 
+    @property
+    def database_path(self) -> str:
+        return self._database_path
+
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self._database_path, timeout=10)
         connection.row_factory = sqlite3.Row
@@ -40,6 +44,7 @@ class TicketRepository:
                     requires_human INTEGER NOT NULL,
                     missing_information TEXT NOT NULL,
                     summary TEXT NOT NULL,
+                    citations TEXT NOT NULL DEFAULT '[]',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -54,6 +59,13 @@ class TicketRepository:
                 );
                 """
             )
+            ticket_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(tickets)")
+            }
+            if "citations" not in ticket_columns:
+                connection.execute(
+                    "ALTER TABLE tickets ADD COLUMN citations TEXT NOT NULL DEFAULT '[]'"
+                )
 
     @staticmethod
     def _now() -> str:
@@ -71,6 +83,10 @@ class TicketRepository:
             int(analysis.requires_human),
             json.dumps(analysis.missing_information, ensure_ascii=False),
             analysis.summary,
+            json.dumps(
+                [citation.model_dump() for citation in analysis.citations],
+                ensure_ascii=False,
+            ),
             "escalated" if analysis.requires_human else "open",
         )
 
@@ -92,16 +108,16 @@ class TicketRepository:
                 INSERT INTO tickets (
                     id, tenant_id, customer_id, channel, status, intent, category,
                     priority, language, sentiment, confidence, requires_human,
-                    missing_information, summary, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    missing_information, summary, citations, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ticket_id,
                     tenant_id,
                     customer_id,
                     channel,
-                    values[9],
-                    *values[:9],
+                    values[10],
+                    *values[:10],
                     now,
                     now,
                 ),
@@ -126,12 +142,12 @@ class TicketRepository:
                 UPDATE tickets
                 SET status = ?, intent = ?, category = ?, priority = ?, language = ?,
                     sentiment = ?, confidence = ?, requires_human = ?,
-                    missing_information = ?, summary = ?, updated_at = ?
+                    missing_information = ?, summary = ?, citations = ?, updated_at = ?
                 WHERE tenant_id = ? AND id = ?
                 """,
                 (
-                    values[9],
-                    *values[:9],
+                    values[10],
+                    *values[:10],
                     now,
                     tenant_id,
                     ticket_id,
@@ -165,6 +181,7 @@ class TicketRepository:
         result = dict(ticket)
         result["requires_human"] = bool(result["requires_human"])
         result["missing_information"] = json.loads(result["missing_information"])
+        result["citations"] = json.loads(result["citations"])
         if messages is not None:
             result["messages"] = [dict(message) for message in messages]
         return result
